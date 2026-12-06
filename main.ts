@@ -622,15 +622,17 @@ function mapBack(v: View, ms: number[]): number[] {
   });
 }
 
-/** Two-phase search over all views, phase-1 length increasing, until `limit` nodes are spent. */
-function solve(cube: State, facelets: string, limit: number): number[] {
-  if (isSolved(cube)) return [];
+/**
+ * One cube's search, resumable between tasks. A task is one phase-1 length d on one view; tasks run d = 0, 1, ...
+ * over the six views in turn. When d reaches the best length the search is complete: nothing shorter exists.
+ */
+interface Job {
+  id: string; cube: State; views: View[]; coords: number[][];
+  best: number[] | null; bestLen: number; d: number; vi: number; spent: number; done: boolean;
+}
+
+function newJob(id: string, cube: State, facelets: string): Job {
   const views = viewsOf(facelets);
-  let best: number[] | null = null;
-  bestLen = 23;
-  nodes = 0;
-  nodeLimit = limit;
-  haveSolution = false;
   // Phase-1 coordinates of each view along its own axis and the two others.
   const coords = views.map((v) => {
     const c: number[] = [];
@@ -640,46 +642,87 @@ function solve(cube: State, facelets: string, limit: number): number[] {
       c.push(twistOf(s), flipOf(s), (sliceOf(s) / 24) | 0);
       f = rotateFacelets(f);
     }
+    c.push(cornerPermOf(v.state));
     return c;
   });
-  let stop = false;
-  for (let d = 0; d < bestLen && !stop; d++) {
-    for (let vi = 0; vi < views.length; vi++) {
-      const v = views[vi];
-      const c = coords[vi];
-      current = v.state;
-      if (p1dist(c[0], c[1], c[2]) > d) continue;
-      bestMoves = null;
-      const halted = phase1(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], cornerPermOf(current), 0, d, -1);
-      if (bestMoves !== null) {
-        if (LOG) process.stderr.write(` [d=${d} v=${vi} len=${bestLen} n=${(nodes / 1e6).toFixed(1)}M]`);
-        const mapped = mapBack(v, bestMoves);
-        if (isSolved(applyMoves(cube, mapped))) best = mapped;
-        else throw new Error('internal: mapped solution does not solve');
-      }
-      if (halted || d >= bestLen) { stop = halted; break; }
-    }
-    if (LOG) process.stderr.write(` (d${d}:${(nodes / 1e6).toFixed(1)}M)`);
-    if (nodes > nodeLimit && best !== null) break;
+  const solved = isSolved(cube);
+  return { id, cube, views, coords, best: solved ? [] : null, bestLen: solved ? 0 : 23, d: 0, vi: 0, spent: 0, done: solved };
+}
+
+/**
+ * Runs the job's next task. It may stop inside the task once `limit` nodes are spent and a solution is known; the
+ * task is then left to be run again from its start. Returns the nodes spent.
+ */
+function runTask(job: Job, limit: number): number {
+  const v = job.views[job.vi], c = job.coords[job.vi];
+  bestLen = job.bestLen;
+  haveSolution = job.best !== null;
+  nodes = 0;
+  nodeLimit = limit;
+  bestMoves = null;
+  current = v.state;
+  let halted = false;
+  if (p1dist(c[0], c[1], c[2]) <= job.d) halted = phase1(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], 0, job.d, -1);
+  if (bestMoves !== null) {
+    const mapped = mapBack(v, bestMoves);
+    if (!isSolved(applyMoves(job.cube, mapped))) throw new Error('internal: mapped solution does not solve');
+    job.best = mapped;
+    job.bestLen = mapped.length;
+    if (LOG) process.stderr.write(`${job.id} d=${job.d} v=${job.vi} len=${job.bestLen} at ${((job.spent + nodes) / 1e6).toFixed(1)}M\n`);
   }
-  if (best === null) throw new Error('no solution found');
-  return best;
+  job.spent += nodes;
+  if (!halted) {
+    if (++job.vi === job.views.length) { job.vi = 0; job.d++; }
+    if (job.d >= job.bestLen) job.done = true;
+  }
+  return nodes;
 }
 
 // ------------------------------------------------------------------------------------------------ main
+// The work is counted in search nodes, never timed: every cube first gets FIRST_SHARE nodes, then the rest of the
+// budget goes, one task at a time, to the cube whose best solution is longest (ties: the one with the cheapest next
+// task, then the earliest). Each scramble has at most 18 moves, so a cube whose best is longer surely has a shorter one.
 const LOG = !!process.env.SOLVER_LOG;
-const NODE_BUDGET = Number(process.env.SOLVER_NODES ?? 20_000_000);
+const TOTAL_NODES = Number(process.env.SOLVER_NODES ?? 200_000_000);
+const FIRST_SHARE = Number(process.env.SOLVER_FIRST ?? 0.4);
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
-  const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-  const cube = stateFromFacelets(facelets);
-  let text = '';
-  if (cube !== null) {
-    const sol = solve(cube, facelets, NODE_BUDGET);
-    text = sol.map(moveName).join(' ');
-    if (LOG) process.stderr.write(` => ${id} ${sol.length}\n`);
-  }
+
+function writeAnswer(id: string, moves: number[] | null) {
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), text + '\n');
+  writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
+}
+
+const jobs: Job[] = [];
+for (const id of readdirSync(I).sort()) {
+  let job: Job | null = null;
+  try {
+    const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+    const cube = stateFromFacelets(facelets);
+    if (cube !== null) job = newJob(id, cube, facelets);
+  } catch (e) {
+    if (LOG) process.stderr.write(`${id}: ${e}\n`);
+  }
+  if (job === null) writeAnswer(id, null);
+  else jobs.push(job);
+}
+
+let total = 0;
+const firstShare = (TOTAL_NODES * FIRST_SHARE) / Math.max(1, jobs.length);
+for (const job of jobs) {
+  while (!job.done && (job.best === null || job.spent < firstShare)) total += runTask(job, firstShare - job.spent);
+  writeAnswer(job.id, job.best);
+}
+for (;;) {
+  let pick: Job | null = null;
+  for (const job of jobs) {
+    if (job.done) continue;
+    if (pick === null || job.bestLen > pick.bestLen || (job.bestLen === pick.bestLen && job.d < pick.d)) pick = job;
+  }
+  if (pick === null || total >= TOTAL_NODES) break;
+  total += runTask(pick, TOTAL_NODES - total);
+}
+for (const job of jobs) {
+  writeAnswer(job.id, job.best);
+  if (LOG) process.stderr.write(` => ${job.id} ${job.bestLen} (d=${job.d}, ${(job.spent / 1e6).toFixed(1)}M nodes)\n`);
 }
