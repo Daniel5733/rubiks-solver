@@ -709,7 +709,7 @@ function runTask(job: Job, limit: number): number {
 // budget goes, one task at a time, to the cube whose best solution is longest (ties: the one with the cheapest next
 // task, then the earliest). Each scramble has at most 18 moves, so a cube whose best is longer surely has a shorter one.
 const LOG = !!process.env.SOLVER_LOG;
-const TOTAL_NODES = Number(process.env.SOLVER_NODES ?? 260_000_000);
+const TOTAL_NODES = Number(process.env.SOLVER_NODES ?? 230_000_000);
 const FIRST_SHARE = Number(process.env.SOLVER_FIRST ?? 0.3);
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
