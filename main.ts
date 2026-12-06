@@ -216,14 +216,39 @@ function pruneTable(nA: number, mvA: Int32Array, nB: number, mvB: Int32Array, mo
   return t;
 }
 
+/**
+ * Move table for a coordinate that can be decoded: each value is decoded to the part of the cube it describes, turned
+ * by each move (`step`) and encoded again. Unlike moveTable it keeps no cube states, which keeps the heap small.
+ */
+function decodedMoveTable(size: number, decode: (c: number) => number[], step: (a: number[], mv: State) => number[],
+  encode: (a: number[]) => number, moves: number[]): Int32Array {
+  const table = new Int32Array(size * 18).fill(-1);
+  for (let c = 0; c < size; c++) {
+    const a = decode(c);
+    for (const m of moves) table[c * 18 + m] = encode(step(a, MOVES[m]));
+  }
+  return table;
+}
+const digitsOf = (v: number, base: number, n: number) => {
+  const d = new Array(n).fill(0);
+  let sum = 0;
+  for (let i = n - 2; i >= 0; i--) { d[i] = v % base; sum += d[i]; v = Math.floor(v / base); }
+  d[n - 1] = (base - (sum % base)) % base;
+  return d;
+};
+const encodeDigits = (d: number[], base: number) => { let v = 0; for (let i = 0; i < d.length - 1; i++) v = v * base + d[i]; return v; };
+
 const ALL_MOVES = Array.from({ length: 18 }, (_, i) => i);
-const MV_TWIST = moveTable(N_TWIST, twistOf, ALL_MOVES);
-const MV_FLIP = moveTable(N_FLIP, flipOf, ALL_MOVES);
+const MV_TWIST = decodedMoveTable(N_TWIST, (c) => digitsOf(c, 3, 8), (co, mv) => co.map((_, i) => (co[mv.cp[i]] + mv.co[i]) % 3),
+  (co) => encodeDigits(co, 3), ALL_MOVES);
+const MV_FLIP = decodedMoveTable(N_FLIP, (c) => digitsOf(c, 2, 12), (eo, mv) => eo.map((_, i) => (eo[mv.ep[i]] + mv.eo[i]) % 2),
+  (eo) => encodeDigits(eo, 2), ALL_MOVES);
 const MV_SLICE = moveTable(N_SLICE, sliceOf, ALL_MOVES);
 const MV_SPOS = new Int32Array(N_SPOS * 18);
 for (let p = 0; p < N_SPOS; p++) for (let m = 0; m < 18; m++) MV_SPOS[p * 18 + m] = (MV_SLICE[p * 24 * 18 + m] / 24) | 0;
-const MV_CPERM = moveTable(N_PERM, cornerPermOf, ALL_MOVES);
-const MV_EPERM = moveTable(N_PERM, udEdgePermOf, PHASE2_MOVES);
+const MV_CPERM = decodedMoveTable(N_PERM, (c) => permFromIndex(c, 8), (p, mv) => p.map((_, i) => p[mv.cp[i]]), permIndex, ALL_MOVES);
+const MV_EPERM = decodedMoveTable(N_PERM, (c) => permFromIndex(c, 8).concat([8, 9, 10, 11]), (p, mv) => p.map((_, i) => p[mv.ep[i]]),
+  (p) => permIndex(p.slice(0, 8)), PHASE2_MOVES);
 const MV_SPERM = new Int32Array(N_SPERM * 18).fill(-1);
 for (let p = 0; p < 24; p++) for (const m of PHASE2_MOVES) MV_SPERM[p * 18 + m] = MV_SLICE[p * 18 + m];
 
@@ -444,7 +469,8 @@ const P1_DIST = (() => {
   t[start] = 0;
   frontier[0] = start;
   for (let d = 0; d < P1_CAP - 1; d++) {
-    let next = new Int32Array(Math.max(1024, size * 16));
+    const lastLayer = d + 1 === P1_CAP - 1; // the deepest layer is marked but never expanded: keep no list of it
+    let next = new Int32Array(lastLayer ? 0 : Math.max(1024, size * 16));
     let nsize = 0;
     const push = (i: number) => {
       if (nsize === next.length) { const g = new Int32Array(next.length * 2); g.set(next); next = g; }
@@ -459,11 +485,11 @@ const P1_DIST = (() => {
         const cls2 = FS_CLASS[fs2];
         const tw2 = TWIST_CONJ[MV_TWIST[tw * 18 + m] * N_SYM + FS_SYM[fs2]];
         const j = cls2 * N_TWIST + tw2;
-        if (t[j] === 255) { t[j] = d + 1; push(j); }
+        if (t[j] === 255) { t[j] = d + 1; if (!lastLayer) push(j); }
         if (HAS_STAB[cls2]) {
           for (const k of FS_STAB[cls2]) {
             const j2 = cls2 * N_TWIST + TWIST_CONJ[tw2 * N_SYM + k];
-            if (t[j2] === 255) { t[j2] = d + 1; push(j2); }
+            if (t[j2] === 255) { t[j2] = d + 1; if (!lastLayer) push(j2); }
           }
         }
       }
@@ -683,8 +709,8 @@ function runTask(job: Job, limit: number): number {
 // budget goes, one task at a time, to the cube whose best solution is longest (ties: the one with the cheapest next
 // task, then the earliest). Each scramble has at most 18 moves, so a cube whose best is longer surely has a shorter one.
 const LOG = !!process.env.SOLVER_LOG;
-const TOTAL_NODES = Number(process.env.SOLVER_NODES ?? 200_000_000);
-const FIRST_SHARE = Number(process.env.SOLVER_FIRST ?? 0.4);
+const TOTAL_NODES = Number(process.env.SOLVER_NODES ?? 260_000_000);
+const FIRST_SHARE = Number(process.env.SOLVER_FIRST ?? 0.3);
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
