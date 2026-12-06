@@ -101,6 +101,14 @@ const EDGE_FACELETS = [
 const CORNER_COLOURS = ['URF', 'UFL', 'ULB', 'UBR', 'DFR', 'DLF', 'DBL', 'DRB'];
 const EDGE_COLOURS = ['UR', 'UF', 'UL', 'UB', 'DR', 'DF', 'DL', 'DB', 'FR', 'FL', 'BL', 'BR'];
 
+function faceletsOf(st: State): string {
+  const out = new Array<string>(54);
+  for (let f = 0; f < 6; f++) out[f * 9 + 4] = FACE_NAMES[f];
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CORNER_FACELETS[i][(n + st.co[i]) % 3]] = CORNER_COLOURS[st.cp[i]][n];
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EDGE_FACELETS[i][(n + st.eo[i]) % 2]] = EDGE_COLOURS[st.ep[i]][n];
+  return out.join('');
+}
+
 function stateFromFacelets(s: string): State | null {
   if (!/^[URFDLB]{54}$/.test(s)) return null;
   const st = solvedState();
@@ -219,11 +227,279 @@ const MV_EPERM = moveTable(N_PERM, udEdgePermOf, PHASE2_MOVES);
 const MV_SPERM = new Int32Array(N_SPERM * 18).fill(-1);
 for (let p = 0; p < 24; p++) for (const m of PHASE2_MOVES) MV_SPERM[p * 18 + m] = MV_SLICE[p * 18 + m];
 
-const PR_TWIST_SLICE = pruneTable(N_TWIST, MV_TWIST, N_SPOS, MV_SPOS, ALL_MOVES, [0]);
-const PR_FLIP_SLICE = pruneTable(N_FLIP, MV_FLIP, N_SPOS, MV_SPOS, ALL_MOVES, [0]);
-const PR_TWIST_FLIP = pruneTable(N_TWIST, MV_TWIST, N_FLIP, MV_FLIP, ALL_MOVES, [0]);
 const PR_CPERM_SPERM = pruneTable(N_PERM, MV_CPERM, N_SPERM, MV_SPERM, PHASE2_MOVES, [0]);
 const PR_EPERM_SPERM = pruneTable(N_PERM, MV_EPERM, N_SPERM, MV_SPERM, PHASE2_MOVES, [0]);
+
+// ------------------------------------------------------------------------------------------------ corner database
+// Exact distance of the corners alone (permutation x twist, 88M states), stored once per class of corner permutations
+// under the 16 symmetries that keep the U-D axis (rotations about it, the half turn about F-B, and their mirror
+// images): about 2768 classes x 2187 twists. Conjugating by such a symmetry keeps a corner's U/D sticker on U/D, so
+// the twist conjugates on its own (a mirror image reverses the twist).
+
+/**
+ * For each of the 16 symmetries: where each corner and edge position goes, whether it is a mirror image, and for each
+ * edge position whether the symmetry carries its reference sticker (the first of EDGE_FACELETS) off the reference
+ * sticker of the position it lands on (then the edge's flip changes).
+ */
+const SYMS: { pos: number[]; epos: number[]; eref: number[]; mirror: boolean }[] = [];
+{
+  const sumNormals = (fs: number[]) => {
+    const v: Vec = [0, 0, 0];
+    for (const k of fs) { const n = FACE_NORMAL[(k / 9) | 0]; v[0] += n[0]; v[1] += n[1]; v[2] += n[2]; }
+    return v;
+  };
+  const same = (a: Vec, b: Vec) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+  const cornerVec = CORNER_FACELETS.map(sumNormals);
+  const edgeVec = EDGE_FACELETS.map(sumNormals);
+  for (const swap of [false, true]) for (let signs = 0; signs < 8; signs++) {
+    const sx = signs & 1 ? -1 : 1, sy = signs & 2 ? -1 : 1, sz = signs & 4 ? -1 : 1;
+    const apply = (v: Vec): Vec => swap ? [sx * v[2], sy * v[1], sz * v[0]] : [sx * v[0], sy * v[1], sz * v[2]];
+    const det = sx * sy * sz * (swap ? -1 : 1);
+    const epos = edgeVec.map((v) => edgeVec.findIndex((w) => same(w, apply(v))));
+    const eref = EDGE_FACELETS.map((fs, i) => {
+      const k = fs[0], face = (k / 9) | 0, r = ((k % 9) / 3) | 0, c = k % 3;
+      const to = FACELET_INDEX.get(vkey(apply(faceletPos(face, r, c)), apply(FACE_NORMAL[face])));
+      return to === EDGE_FACELETS[epos[i]][0] ? 0 : 1;
+    });
+    SYMS.push({ pos: cornerVec.map((v) => cornerVec.findIndex((w) => same(w, apply(v)))), epos, eref, mirror: det < 0 });
+  }
+}
+const N_SYM = 16;
+
+function permFromIndex(idx: number, n: number): number[] {
+  const left = Array.from({ length: n }, (_, i) => i);
+  const p: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const f = FACT[n - 1 - i];
+    const k = Math.floor(idx / f);
+    idx -= k * f;
+    p.push(left.splice(k, 1)[0]);
+  }
+  return p;
+}
+function twistDigits(t: number): number[] {
+  const co = new Array(8).fill(0);
+  let sum = 0;
+  for (let i = 6; i >= 0; i--) { co[i] = t % 3; sum += co[i]; t = (t / 3) | 0; }
+  co[7] = (3 - (sum % 3)) % 3;
+  return co;
+}
+
+/** CP_CONJ[cp * 16 + k], TWIST_CONJ[tw * 16 + k]: the coordinates of the cube conjugated by symmetry k. */
+const CP_CONJ = new Int32Array(N_PERM * N_SYM);
+const TWIST_CONJ = new Uint16Array(N_TWIST * N_SYM);
+for (let c = 0; c < N_PERM; c++) {
+  const p = permFromIndex(c, 8);
+  for (let k = 0; k < N_SYM; k++) {
+    const s = SYMS[k].pos, q = new Array(8);
+    for (let i = 0; i < 8; i++) q[s[i]] = s[p[i]];
+    CP_CONJ[c * N_SYM + k] = permIndex(q);
+  }
+}
+for (let t = 0; t < N_TWIST; t++) {
+  const co = twistDigits(t);
+  for (let k = 0; k < N_SYM; k++) {
+    const s = SYMS[k], q = new Array(8);
+    for (let i = 0; i < 8; i++) q[s.pos[i]] = s.mirror ? (3 - co[i]) % 3 : co[i];
+    let v = 0;
+    for (let i = 0; i < 7; i++) v = v * 3 + q[i];
+    TWIST_CONJ[t * N_SYM + k] = v;
+  }
+}
+/** Each corner permutation's class, and a symmetry carrying it to its class's representative. */
+const CP_CLASS = new Int32Array(N_PERM).fill(-1);
+const CP_SYM = new Int32Array(N_PERM);
+const CLASS_REP: number[] = [];
+const CLASS_STAB: number[][] = []; // the symmetries (other than identity) fixing the representative
+for (let c = 0; c < N_PERM; c++) {
+  if (CP_CLASS[c] !== -1) continue;
+  const cls = CLASS_REP.length;
+  CLASS_REP.push(c);
+  const stab: number[] = [];
+  for (let k = 0; k < N_SYM; k++) {
+    const d = CP_CONJ[c * N_SYM + k];
+    if (d === c && k !== 0) stab.push(k);
+    if (CP_CLASS[d] === -1) { CP_CLASS[d] = cls; CP_SYM[d] = inverseSym(k); }
+  }
+  CLASS_STAB.push(stab);
+}
+/** The symmetry undoing k (each of these 16 is its own inverse or found by search). */
+function inverseSym(k: number): number {
+  for (let j = 0; j < N_SYM; j++) {
+    let ok = true;
+    for (let i = 0; i < 8 && ok; i++) if (SYMS[j].pos[SYMS[k].pos[i]] !== i) ok = false;
+    if (ok) return j;
+  }
+  throw new Error('no inverse symmetry');
+}
+const N_CLASS = CLASS_REP.length;
+
+const CORNER_DIST = (() => {
+  const n = N_CLASS * N_TWIST;
+  const t = new Int8Array(n).fill(-1);
+  let filled = 0;
+  const mark = (cls: number, tw: number, d: number) => {
+    const i = cls * N_TWIST + tw;
+    if (t[i] === -1) { t[i] = d; filled++; }
+    for (const k of CLASS_STAB[cls]) {
+      const j = cls * N_TWIST + TWIST_CONJ[tw * N_SYM + k];
+      if (t[j] === -1) { t[j] = d; filled++; }
+    }
+  };
+  mark(0, 0, 0);
+  for (let d = 0; filled < n; d++) {
+    const before = filled;
+    const backward = filled > n / 4;
+    for (let i = 0; i < n; i++) {
+      if (backward ? t[i] !== -1 : t[i] !== d) continue;
+      const cls = (i / N_TWIST) | 0, tw = i - cls * N_TWIST, cp = CLASS_REP[cls];
+      for (let m = 0; m < 18; m++) {
+        const cp2 = MV_CPERM[cp * 18 + m], tw2 = MV_TWIST[tw * 18 + m];
+        const k = CP_SYM[cp2];
+        const cls2 = CP_CLASS[cp2], tw3 = TWIST_CONJ[tw2 * N_SYM + k];
+        if (backward) {
+          if (t[cls2 * N_TWIST + tw3] === d) { mark(cls, tw, d + 1); break; }
+        } else if (t[cls2 * N_TWIST + tw3] === -1) mark(cls2, tw3, d + 1);
+      }
+    }
+    if (filled === before) throw new Error('corner table stuck');
+  }
+  return t;
+})();
+const cornerDist = (cp: number, tw: number) => CORNER_DIST[CP_CLASS[cp] * N_TWIST + TWIST_CONJ[tw * N_SYM + CP_SYM[cp]]];
+
+// ------------------------------------------------------------------------------------------------ phase-1 database
+// Distance to the subgroup <U, D, R2, L2, F2, B2> for the whole phase-1 coordinate (twist x flip x slice positions,
+// 2.2G states), stored once per class of (slice positions, flip) under the 16 symmetries: 64430 classes x 2187 twists.
+// The table is filled breadth-first up to P1_CAP - 1 moves; every state it did not reach is at least P1_CAP away.
+// The cap trades table strength for start-up time: cap 9 builds in about a second, cap 10 takes ten times longer.
+const P1_CAP = Number(process.env.SOLVER_P1CAP ?? 9);
+const N_FS = N_SPOS * N_FLIP;
+
+/** The four positions of the slice edges for each slice-position index (sliceOf's combination). */
+const SLICE_SETS: number[][] = new Array(N_SPOS);
+for (let a = 0; a < 4096; a++) {
+  const bits: number[] = [];
+  for (let j = 0; j < 12; j++) if (a & (1 << j)) bits.push(j);
+  if (bits.length !== 4) continue;
+  let idx = 0, x = 0;
+  for (let j = 11; j >= 0; j--) if (a & (1 << j)) { idx += binom(11 - j, x + 1); x++; }
+  SLICE_SETS[idx] = bits;
+}
+/** (slice positions, flip) of the cube conjugated by symmetry k. */
+function conjFlipSlice(fs: number, k: number): number {
+  const sp = (fs / N_FLIP) | 0;
+  let fl = fs - sp * N_FLIP;
+  const eo = new Array(12).fill(0);
+  let par = 0;
+  for (let i = 10; i >= 0; i--) { eo[i] = fl & 1; par ^= eo[i]; fl >>= 1; }
+  eo[11] = par;
+  const isSlice = new Array(12).fill(false);
+  for (const j of SLICE_SETS[sp]) isSlice[j] = true;
+  const s = SYMS[k];
+  const slice2 = new Array(12).fill(false), eo2 = new Array(12).fill(0);
+  for (let i = 0; i < 12; i++) {
+    // The cubie at i is a slice edge exactly when i holds one; its own reference-sticker change is that of its kind.
+    const own = isSlice[i] ? s.eref[8] : s.eref[0];
+    slice2[s.epos[i]] = isSlice[i];
+    eo2[s.epos[i]] = eo[i] ^ s.eref[i] ^ own;
+  }
+  let a = 0, x = 0, f2 = 0;
+  for (let j = 11; j >= 0; j--) if (slice2[j]) { a += binom(11 - j, x + 1); x++; }
+  for (let i = 0; i < 11; i++) f2 = f2 * 2 + eo2[i];
+  return a * N_FLIP + f2;
+}
+for (const s of SYMS) {
+  for (let i = 9; i < 12; i++) if (s.eref[i] !== s.eref[8]) throw new Error('slice edge stickers disagree');
+  for (let i = 1; i < 8; i++) if (s.eref[i] !== s.eref[0]) throw new Error('layer edge stickers disagree');
+}
+
+const FS_CLASS = new Int32Array(N_FS).fill(-1);
+const FS_SYM = new Uint8Array(N_FS);
+const FS_REP: number[] = [];
+const FS_STAB: number[][] = [];
+for (let fs = 0; fs < N_FS; fs++) {
+  if (FS_CLASS[fs] !== -1) continue;
+  const cls = FS_REP.length;
+  FS_REP.push(fs);
+  const stab: number[] = [];
+  for (let k = 0; k < N_SYM; k++) {
+    const d = conjFlipSlice(fs, k);
+    if (d === fs && k !== 0) stab.push(k);
+    if (FS_CLASS[d] === -1) { FS_CLASS[d] = cls; FS_SYM[d] = inverseSym(k); }
+  }
+  FS_STAB.push(stab);
+}
+const N_FS_CLASS = FS_REP.length;
+
+const P1_DIST = (() => {
+  const n = N_FS_CLASS * N_TWIST;
+  const t = new Uint8Array(n).fill(255);
+  const HAS_STAB = new Uint8Array(N_FS_CLASS);
+  for (let c = 0; c < N_FS_CLASS; c++) HAS_STAB[c] = FS_STAB[c].length > 0 ? 1 : 0;
+  // Breadth-first, one frontier list per distance (the depth-8 list holds about 7.8M entries).
+  let frontier = new Int32Array(1);
+  let size = 1;
+  const start = FS_CLASS[0] * N_TWIST;
+  t[start] = 0;
+  frontier[0] = start;
+  for (let d = 0; d < P1_CAP - 1; d++) {
+    let next = new Int32Array(Math.max(1024, size * 16));
+    let nsize = 0;
+    const push = (i: number) => {
+      if (nsize === next.length) { const g = new Int32Array(next.length * 2); g.set(next); next = g; }
+      next[nsize++] = i;
+    };
+    for (let q = 0; q < size; q++) {
+      const i = frontier[q];
+      const cls = (i / N_TWIST) | 0, tw = i - cls * N_TWIST, fs = FS_REP[cls];
+      const sp = (fs / N_FLIP) | 0, fl = fs - sp * N_FLIP;
+      for (let m = 0; m < 18; m++) {
+        const fs2 = MV_SPOS[sp * 18 + m] * N_FLIP + MV_FLIP[fl * 18 + m];
+        const cls2 = FS_CLASS[fs2];
+        const tw2 = TWIST_CONJ[MV_TWIST[tw * 18 + m] * N_SYM + FS_SYM[fs2]];
+        const j = cls2 * N_TWIST + tw2;
+        if (t[j] === 255) { t[j] = d + 1; push(j); }
+        if (HAS_STAB[cls2]) {
+          for (const k of FS_STAB[cls2]) {
+            const j2 = cls2 * N_TWIST + TWIST_CONJ[tw2 * N_SYM + k];
+            if (t[j2] === 255) { t[j2] = d + 1; push(j2); }
+          }
+        }
+      }
+    }
+    frontier = next;
+    size = nsize;
+  }
+  for (let i = 0; i < n; i++) if (t[i] === 255) t[i] = P1_CAP;
+  return t;
+})();
+/** Lower bound (exact below P1_CAP) on the phase-1 distance. */
+/** Per (slice positions, flip): its class's row offset in P1_DIST times 16, plus the symmetry to apply to the twist. */
+const FS_ROW_SYM = new Uint32Array(N_FS);
+for (let fs = 0; fs < N_FS; fs++) FS_ROW_SYM[fs] = FS_CLASS[fs] * N_TWIST * 16 + FS_SYM[fs];
+function p1dist(tw: number, fl: number, sp: number): number {
+  const x = FS_ROW_SYM[sp * N_FLIP + fl];
+  return P1_DIST[(x >>> 4) + TWIST_CONJ[tw * N_SYM + (x & 15)]];
+}
+
+if (process.env.SOLVER_SELFTEST) {
+  // The phase-1 distances 0 to 9 of all 2,217,093,120 states, as published; farther ones read as the cap.
+  const known = [1, 4, 50, 592, 7156, 87236, 1043817, 12070278, 124946368, 821605960];
+  const hist = new Array(P1_CAP + 1).fill(0);
+  for (let sp = 0; sp < N_SPOS; sp++) for (let fl = 0; fl < N_FLIP; fl++) for (let tw = 0; tw < N_TWIST; tw++) hist[p1dist(tw, fl, sp)]++;
+  for (let d = 0; d < P1_CAP; d++) if (hist[d] !== known[d]) throw new Error('phase-1 table wrong: ' + hist.join(' '));
+  process.stderr.write('flip-slice classes ' + N_FS_CLASS + ', phase-1 table ok\n');
+}
+
+if (process.env.SOLVER_SELFTEST) {
+  // Exact counts over all 88,179,840 corner states (distances 0 to 11), as published for the corner database.
+  const hist = new Array(12).fill(0);
+  for (let cp = 0; cp < N_PERM; cp++) for (let tw = 0; tw < N_TWIST; tw++) hist[cornerDist(cp, tw)]++;
+  const known = [1, 18, 243, 2874, 28000, 205416, 1168516, 5402628, 20776176, 45391616, 15139616, 64736];
+  if (hist.some((h, i) => h !== known[i])) throw new Error('corner table wrong: ' + hist.join(' '));
+  process.stderr.write('classes ' + N_CLASS + ' corner table ok' + '\n');
+}
 
 // ------------------------------------------------------------------------------------------------ search
 const MOVE_FACE = new Int32Array(18);
@@ -233,34 +509,52 @@ let nodes = 0;
 let nodeLimit = 0;
 let bestLen = 0;
 let bestMoves: number[] | null = null;
+let haveSolution = false;
+/** Move m of a cube, as seen in the cube turned bodily once / twice by `rot`. */
+const MOVE_ROT1 = new Int32Array(18), MOVE_ROT2 = new Int32Array(18);
+for (let m = 0; m < 18; m++) {
+  MOVE_ROT1[m] = ROT_FACE[MOVE_FACE[m]] * 3 + (m % 3);
+  MOVE_ROT2[m] = ROT_FACE[ROT_FACE[MOVE_FACE[m]]] * 3 + (m % 3);
+}
 let current: State = solvedState();
 const path = new Int32Array(64);
 
-function h1(tw: number, fl: number, sp: number): number {
-  const a = PR_TWIST_SLICE[tw * N_SPOS + sp], b = PR_FLIP_SLICE[fl * N_SPOS + sp], c = PR_TWIST_FLIP[tw * N_FLIP + fl];
-  return a > b ? (a > c ? a : c) : (b > c ? b : c);
-}
 function h2(cp: number, ep: number, sp: number): number {
   const a = PR_CPERM_SPERM[cp * 24 + sp], b = PR_EPERM_SPERM[ep * 24 + sp];
   return a > b ? a : b;
 }
 
-/** Phase 1: exactly `togo` more moves to the subgroup <U, D, R2, L2, F2, B2>. Returns true to stop everything. */
-function phase1(tw: number, fl: number, sp: number, depth: number, togo: number, last: number): boolean {
+/**
+ * Phase 1: exactly `togo` more moves to the subgroup <U, D, R2, L2, F2, B2>. Besides the view's own axis (t0, f0, s0)
+ * it follows the phase-1 coordinates of the cube seen along the two other axes (t1.., t2..): the distance to solved
+ * is at least the phase-1 distance along any axis, which prunes branches that cannot beat the best length so far.
+ * Returns true to stop everything.
+ */
+function phase1(t0: number, f0: number, s0: number, t1: number, f1: number, s1: number, t2: number, f2: number, s2: number,
+  cp: number, depth: number, togo: number, last: number): boolean {
   if (togo === 0) return startPhase2(depth);
-  const inH = tw === 0 && fl === 0 && sp === 0;
+  const inH = t0 === 0 && f0 === 0 && s0 === 0;
+  const room = bestLen - 1 - depth; // moves left for a strictly shorter solution
   for (let m = 0; m < 18; m++) {
     const f = MOVE_FACE[m];
     if (f === last || f + 3 === last) { m += 2; continue; }
     if (inH && IN_PHASE2[m]) continue;
-    const t2 = MV_TWIST[tw * 18 + m], f2 = MV_FLIP[fl * 18 + m], s2 = MV_SPOS[sp * 18 + m];
     nodes++;
-    if (h1(t2, f2, s2) >= togo) continue;
+    const a0 = MV_TWIST[t0 * 18 + m], b0 = MV_FLIP[f0 * 18 + m], c0 = MV_SPOS[s0 * 18 + m];
+    if (togo === 1) { if (a0 !== 0 || b0 !== 0 || c0 !== 0) continue; } // the last move must reach the subgroup
+    else if (p1dist(a0, b0, c0) >= togo) continue;
+    // The other bounds can only prune when the room left is within their range (p1dist <= P1_CAP, corners <= 11).
+    const m1 = MOVE_ROT1[m], m2 = MOVE_ROT2[m];
+    const a1 = MV_TWIST[t1 * 18 + m1], b1 = MV_FLIP[f1 * 18 + m1], c1 = MV_SPOS[s1 * 18 + m1];
+    const a2 = MV_TWIST[t2 * 18 + m2], b2 = MV_FLIP[f2 * 18 + m2], c2 = MV_SPOS[s2 * 18 + m2];
+    const cp2 = MV_CPERM[cp * 18 + m];
+    if (room <= 11 && cornerDist(cp2, a0) >= room) continue;
+    if (room <= P1_CAP && (p1dist(a1, b1, c1) >= room || p1dist(a2, b2, c2) >= room)) continue;
     path[depth] = m;
-    if (phase1(t2, f2, s2, depth + 1, togo - 1, f)) return true;
+    if (phase1(a0, b0, c0, a1, b1, c1, a2, b2, c2, cp2, depth + 1, togo - 1, f)) return true;
     if (depth + togo >= bestLen) return false; // a shorter solution was found below: this phase-1 length is done
   }
-  return nodes > nodeLimit;
+  return haveSolution && nodes > nodeLimit;
 }
 
 function startPhase2(len1: number): boolean {
@@ -278,9 +572,10 @@ function startPhase2(len1: number): boolean {
     if (phase2(cp, ep, sp, len1, len2, last)) {
       bestLen = len1 + len2;
       bestMoves = Array.from(path.subarray(0, bestLen));
+      haveSolution = true;
       return false;
     }
-    if (nodes > nodeLimit) return true;
+    if (haveSolution && nodes > nodeLimit) return true;
   }
   return false;
 }
@@ -335,21 +630,36 @@ function solve(cube: State, facelets: string, limit: number): number[] {
   bestLen = 23;
   nodes = 0;
   nodeLimit = limit;
+  haveSolution = false;
+  // Phase-1 coordinates of each view along its own axis and the two others.
+  const coords = views.map((v) => {
+    const c: number[] = [];
+    let f = faceletsOf(v.state);
+    for (let k = 0; k < 3; k++) {
+      const s = stateFromFacelets(f)!;
+      c.push(twistOf(s), flipOf(s), (sliceOf(s) / 24) | 0);
+      f = rotateFacelets(f);
+    }
+    return c;
+  });
   let stop = false;
   for (let d = 0; d < bestLen && !stop; d++) {
-    for (const v of views) {
+    for (let vi = 0; vi < views.length; vi++) {
+      const v = views[vi];
+      const c = coords[vi];
       current = v.state;
-      const tw = twistOf(current), fl = flipOf(current), sp = (sliceOf(current) / 24) | 0;
-      if (h1(tw, fl, sp) > d) continue;
+      if (p1dist(c[0], c[1], c[2]) > d) continue;
       bestMoves = null;
-      const halted = phase1(tw, fl, sp, 0, d, -1);
+      const halted = phase1(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], cornerPermOf(current), 0, d, -1);
       if (bestMoves !== null) {
+        if (LOG) process.stderr.write(` [d=${d} v=${vi} len=${bestLen} n=${(nodes / 1e6).toFixed(1)}M]`);
         const mapped = mapBack(v, bestMoves);
         if (isSolved(applyMoves(cube, mapped))) best = mapped;
         else throw new Error('internal: mapped solution does not solve');
       }
       if (halted || d >= bestLen) { stop = halted; break; }
     }
+    if (LOG) process.stderr.write(` (d${d}:${(nodes / 1e6).toFixed(1)}M)`);
     if (nodes > nodeLimit && best !== null) break;
   }
   if (best === null) throw new Error('no solution found');
@@ -357,6 +667,7 @@ function solve(cube: State, facelets: string, limit: number): number[] {
 }
 
 // ------------------------------------------------------------------------------------------------ main
+const LOG = !!process.env.SOLVER_LOG;
 const NODE_BUDGET = Number(process.env.SOLVER_NODES ?? 20_000_000);
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -367,7 +678,7 @@ for (const id of readdirSync(I).sort()) {
   if (cube !== null) {
     const sol = solve(cube, facelets, NODE_BUDGET);
     text = sol.map(moveName).join(' ');
-    if (process.env.SOLVER_LOG) process.stderr.write(`${id} ${sol.length} nodes=${nodes}\n`);
+    if (LOG) process.stderr.write(` => ${id} ${sol.length}\n`);
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), text + '\n');
